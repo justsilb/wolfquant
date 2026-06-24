@@ -33,6 +33,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .database import get_connection, init_db
+from .signals.schema import create_signal_tables
+from .signals.router import router as signal_router
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -172,6 +174,15 @@ async def lifespan(app: FastAPI):
     init_db(settings.DB_PATH)
     LOG.info("WolfQuant v%s started — %s", __import__("wolfquant").__version__, settings.DB_PATH)
 
+    # Initialize signal tables
+    try:
+        sig_conn = get_connection(settings.DB_PATH)
+        create_signal_tables(sig_conn)
+        sig_conn.close()
+        LOG.info("Signal intelligence tables initialized")
+    except Exception as exc:
+        LOG.warning("Could not init signal tables: %s", exc)
+
     yield
 
     ws_task.cancel()
@@ -195,6 +206,9 @@ app.add_middleware(
 # ── Static files ─────────────────────────────────────────────────────
 if REACT_READY:
     app.mount("/assets", StaticFiles(directory=REACT_DIST / "assets"), name="assets")
+
+# ── Signal Intelligence Router ───────────────────────────────────────
+app.include_router(signal_router)
 
 
 @app.get("/api/quotes")
@@ -629,11 +643,12 @@ async def ws_quotes(websocket: WebSocket):
 @app.get("/{full_path:path}")
 async def serve_spa(full_path: str):
     """Serve React SPA — all non-API routes return index.html."""
-    if REACT_READY and (REACT_DIST / full_path).exists():
-        return FileResponse(REACT_DIST / full_path)
-    if REACT_READY:
-        return FileResponse(REACT_DIST / "index.html")
-    return JSONResponse({"error": "Frontend not built. Run: cd frontend && npm run build"}, status_code=404)
+    if not REACT_READY:
+        return JSONResponse({"error": "Frontend not built. Run: cd frontend && npm run build"}, status_code=404)
+    target = REACT_DIST / (full_path or "index.html")
+    if not full_path or (target.exists() and target.is_file()):
+        return FileResponse(target)
+    return FileResponse(REACT_DIST / "index.html")
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
