@@ -351,7 +351,7 @@ def compute_aggregate_edge_scores(conn, categories: list[str] | None = None,
     """
     # Fetch per-symbol scores as base
     rows = conn.execute(
-        """SELECT category, subcategory, signal_side,
+        """SELECT category, subcategory, signal_side, symbol,
                   event_count, mean_return_15m, mean_return_1h,
                   mean_return_4h, mean_return_1d, win_rate_1h, win_rate_1d
            FROM signal_edge_scores
