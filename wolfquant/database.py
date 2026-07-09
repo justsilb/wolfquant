@@ -4,6 +4,8 @@ Zero-config: database is created on first use. All tables use IF NOT EXISTS
 so the module is safe to import at any time.
 """
 
+from __future__ import annotations
+
 import sqlite3
 from pathlib import Path
 

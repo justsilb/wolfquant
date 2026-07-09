@@ -6,6 +6,16 @@ All configuration via environment variables (see .env.example).
 
 import os
 import sys
+from pathlib import Path
+
+# Load .env from project root (before any other imports)
+try:
+    from dotenv import load_dotenv
+    dotenv_path = Path(__file__).resolve().parent.parent / ".env"
+    if dotenv_path.exists():
+        load_dotenv(dotenv_path)
+except ImportError:
+    pass
 
 
 def main():
@@ -13,7 +23,7 @@ def main():
     host = os.getenv("WOLFQUANT_HOST", "0.0.0.0")
 
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401
     except ImportError:
         print("uvicorn not installed. Run: pip install uvicorn")
         sys.exit(1)
@@ -29,4 +39,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # Catch Python 3.9 typing compatibility issues before they confuse users
+    import warnings
+    if sys.version_info < (3, 10):
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
     main()
