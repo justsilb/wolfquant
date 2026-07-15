@@ -32,6 +32,8 @@ STOP_LOSS_PCT = 0.08       # 8% stop-loss on any position
 TAKE_PROFIT_PCT = 0.15     # 15% take-profit on any position
 COMMISSION_PCT = 0.001     # 0.1% commission per trade (realistic for retail)
 MAX_CONSECUTIVE_STOPS = 3   # Blacklist ticker after this many stop-losses on same edge
+POSITION_MAX_AGE_DAYS = 5   # Auto-rotate positions older than this if flat/negative
+ROTATION_SHARPE_MARGIN = 10  # New signal must beat weakest position's Sharpe by this much
 
 # ── Death-spiral prevention ────────────────────────────────────────────
 # Tracks consecutive stop-losses on (symbol, edge_key) pairs.
@@ -246,6 +248,23 @@ class MockAccount:
                 }
         except Exception as exc:
             LOG.warning("Could not load account state: %s", exc)
+        finally:
+            conn.close()
+
+    def _get_entry_metadata(self, symbol: str) -> dict[str, Any]:
+        """Get the entry Sharpe and date for a position from its buy reason."""
+        conn = self._get_conn()
+        try:
+            row = conn.execute(
+                "SELECT reason, timestamp FROM trades WHERE symbol=? AND side='buy' "
+                "ORDER BY timestamp DESC LIMIT 1",
+                (symbol,),
+            ).fetchone()
+            if row and row["reason"] and "sharpe_" in str(row["reason"]):
+                m = re.search(r"sharpe_(\d+\.?\d*)", str(row["reason"]))
+                sharpe = float(m.group(1)) if m else 0.0
+                return {"entry_sharpe": sharpe, "entry_date": str(row["timestamp"])[:10]}
+            return {"entry_sharpe": 0.0, "entry_date": "unknown"}
         finally:
             conn.close()
 
@@ -675,6 +694,103 @@ def mock_trading_tick(db_path: Path) -> dict[str, Any]:
     conn.close()
 
     result["signal_actions"] = len(actions)
+
+    # ── Position Rotation Logic ─────────────────────────────────────
+    # When portfolio is full, rotate out the weakest position if a stronger
+    # signal arrives. Also auto-close stale positions (older than 5 days, flat/negative).
+    rotations = 0
+    if account.position_count >= MAX_POSITIONS and actions:
+        position_meta = {
+            sym: account._get_entry_metadata(sym)
+            for sym in account.positions
+        }
+
+        for action in actions:
+            sig = action["signal"]
+            edge = action["edge"]
+            sym = sig["symbol"]
+            signal_side = sig.get("signal_side", edge.get("signal_side", "neutral"))
+
+            # Skip bearish, blacklisted, or already held
+            if signal_side not in ("bullish", "neutral"):
+                continue
+            if _is_blacklisted(sym):
+                continue
+            if sym in account.positions:
+                continue
+
+            new_sharpe = abs(float(edge.get("sharpe_1h", 0) or 0))
+            if new_sharpe == 0:
+                continue
+
+            # Rank positions: find weakest by entry Sharpe, and stale by age
+            weakest_sym = None
+            weakest_sharpe = float("inf")
+            stale_candidates = []
+
+            for p_sym, meta in position_meta.items():
+                # Track staleness
+                if meta["entry_date"] != "unknown":
+                    try:
+                        entry_date = datetime.strptime(
+                            meta["entry_date"], "%Y-%m-%d"
+                        ).date()
+                        age_days = (date.today() - entry_date).days
+                        if age_days >= POSITION_MAX_AGE_DAYS:
+                            pos = account.positions[p_sym]
+                            quote = quotes.get(p_sym, {})
+                            price = float(quote.get("price", 0))
+                            if price > 0:
+                                pnl_pct = (price - pos["avg_cost"]) / pos["avg_cost"]
+                                if pnl_pct < 0.03:  # Less than 3% — not earning
+                                    stale_candidates.append(
+                                        (p_sym, meta["entry_sharpe"], age_days)
+                                    )
+                    except ValueError:
+                        pass
+
+                # Track weakest by Sharpe
+                if meta["entry_sharpe"] < weakest_sharpe:
+                    weakest_sharpe = meta["entry_sharpe"]
+                    weakest_sym = p_sym
+
+            # Decide rotation target: stale first, then weakest-by-Sharpe if margin met
+            rotation_target = None
+            if stale_candidates:
+                # Pick the stalest position (oldest)
+                stale_candidates.sort(key=lambda x: x[2], reverse=True)
+                rotation_target = stale_candidates[0][0]
+            elif weakest_sym and (new_sharpe - weakest_sharpe) >= ROTATION_SHARPE_MARGIN:
+                rotation_target = weakest_sym
+
+            if rotation_target:
+                rquote = quotes.get(rotation_target)
+                if rquote and rquote.get("price"):
+                    rprice = float(rquote["price"])
+                    rpos = account.positions[rotation_target]
+                    sell_result = account.execute_sell(
+                        rotation_target,
+                        rpos["shares"],
+                        rprice,
+                        reason=(
+                            f"rotation_out_for_{sym}"
+                            f"_old_sharpe_{weakest_sharpe:.1f}"
+                        ),
+                        strategy="position_rotation",
+                    )
+                    if sell_result:
+                        rotations += 1
+                        # Remove from meta so we don't double-rotate
+                        position_meta.pop(rotation_target, None)
+                        LOG.info(
+                            "🔄 ROTATION: Sold %s (Sharpe %.1f) → %s (Sharpe %.1f)",
+                            rotation_target,
+                            weakest_sharpe,
+                            sym,
+                            new_sharpe,
+                        )
+
+    result["rotations"] = rotations
 
     # Execute trades for high-confidence signals
     buys = 0
